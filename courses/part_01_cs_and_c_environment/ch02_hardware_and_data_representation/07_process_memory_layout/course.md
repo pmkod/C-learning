@@ -8,66 +8,62 @@
 
 ## 1. Intuition
 
-Lorsqu'un programme C est exécuté, le système d'exploitation lui attribue un **espace d'adressage virtuel** propre, isolé des autres processus. Toutes les variables et fonctions d'un programme ne vivent pas au même endroit : une constante littérale ne peut pas être modifiée, une variable locale disparaît dès la fin de sa fonction, tandis qu'un bloc alloué par `malloc` persiste jusqu'à l'appel explicite à `free`.
+Lorsqu'un programme C est lancé par le système d'exploitation, ce dernier lui attribue son propre **espace d'adressage virtuel** isolé des autres processus. Toutes les données du programme n'y sont pas stockées au même endroit ni avec les mêmes permissions : le code machine ne doit pas être modifié, une variable locale disparaît dès le retour de sa fonction, tandis qu'un bloc alloué par `malloc` survit jusqu'à son `free`.
 
-Connaître les **segments mémoire d'un processus** (`text`, `rodata`, `data`, `BSS`, `heap`, `stack`) est le socle mental qui rend immédiatement compréhensibles les erreurs de segmentation (*segmentation fault*), les dépassements de pile (*stack overflow*), les fuites mémoire et la portée/durée de vie des variables en C.
+Connaître les **segments mémoire** (`text`, `rodata`, `data`, `BSS`, `heap`, `stack`) permet de comprendre instantanément la durée de vie des variables, la cause d'un *segmentation fault* (ex. écrire dans `rodata`), un *stack overflow* ou une fuite mémoire sur le tas.
 
 ---
 
 ## 2. Explication structurée
 
-### Cartographie typique de l'espace d'adressage virtuel (64 bits Unix/Linux/macOS)
+### Carte typique de l'espace d'adressage virtuel d'un processus (Linux / macOS 64 bits)
 
 ```text
-Adresses hautes (ex. 0x7ff7...)
-+---------------------------------------------------------+
-|  STACK (Pile d'appels)                                  |  Variables locales, paramètres,
-|       |   (croît vers les adresses basses)              |  adresses de retour des fonctions.
-|       v                                                 |  Gestion automatique (LIFO).
-|                                                         |
-|  [ Bibliothèques dynamiques partagées, mmap ]           |  libc / libSystem, fichiers mappés.
-|                                                         |
-|       ^                                                 |
-|       |   (croît vers les adresses hautes / zones mmap) |
-|  HEAP (Tas)                                             |  Allocation dynamique (malloc/calloc/
-+---------------------------------------------------------+  realloc/free). Durée de vie manuelle.
-|  BSS (Block Started by Symbol)                          |  Globales et static non initialisées
-+---------------------------------------------------------+  (mises à zéro par l'OS au démarrage).
-|  DATA (Données initialisées)                            |  Globales et static initialisées != 0.
-+---------------------------------------------------------+
-|  RODATA (Données en lecture seule)                      |  Chaînes littérales, constantes const.
-+---------------------------------------------------------+
-|  TEXT (Code exécutable)                                 |  Instructions machine des fonctions
-+---------------------------------------------------------+  (lecture + exécution, non modifiable).
-Adresses basses (ex. 0x1000...)
+Adresses hautes
++-------------------------------------------------------------+
+|  Espace noyau (non accessible directement en user space)    |
++-------------------------------------------------------------+
+|  Stack (pile)   : variables locales, paramètres, adresses   |
+|        |          de retour de fonctions (croît vers le bas)|
+|        v                                                    |
+|                     (zone libre)                            |
+|        ^                                                    |
+|        |                                                    |
+|  Heap (tas)     : allocations dynamiques (malloc / free)    |
++-------------------------------------------------------------+
+|  BSS            : globales & static non initialisées (= 0)  |
++-------------------------------------------------------------+
+|  Data           : globales & static initialisées (!= 0)     |
++-------------------------------------------------------------+
+|  Rodata         : constantes, littéraux de chaînes ("abc")  |
++-------------------------------------------------------------+
+|  Text (code)    : instructions machine (lecture + exec)     |
++-------------------------------------------------------------+
+Adresses basses
 ```
 
-*(Note : la disposition exacte est randomisée à chaque exécution par **ASLR** — Address Space Layout Randomization — pour des raisons de sécurité, et macOS/Linux placent certaines zones d'allocation `malloc` dans des régions virtuelles distinctes, mais la séparation logique des segments reste identique.)*
+> Note : sur les systèmes modernes (macOS, Linux), l'**ASLR** (*Address Space Layout Randomization*) déplace aléatoirement la base des segments à chaque exécution pour compliquer l'exploitation de failles mémoire. De plus, les allocateurs modernes (notamment `malloc` sur macOS ou pour de gros blocs via `mmap`) peuvent placer les allocations du tas dans des plages virtuelles distinctes.
 
-### Rôle, durée de vie et permissions de chaque segment
+### Caractéristiques des segments
 
-| Segment | Contenu C typique | Permissions mémoire | Durée de vie |
-| :--- | :--- | :--- | :--- |
-| **`text`** | Instructions machine compilées (`main`, fonctions). | Lecture + Exécution (`R-X`) | Toute la durée du processus. |
-| **`rodata`** | Chaînes littérales (`"hello"`), constantes globales `const`. | Lecture seule (`R--`) | Toute la durée du processus. |
-| **`data`** | Variables globales et `static` initialisées à une valeur non nulle (`int g = 42;`). | Lecture + Écriture (`RW-`) | Toute la durée du processus. |
-| **`BSS`** | Variables globales et `static` sans initialiseur explicite ou initialisées à `0`. | Lecture + Écriture (`RW-`) | Toute la durée du processus (n'occupe pas de place dans le fichier binaire sur disque, initialisé à 0 au chargement). |
-| **`heap`** | Mémoire obtenue via `malloc`, `calloc`, `realloc`. | Lecture + Écriture (`RW-`) | De l'allocation jusqu'au `free()` (ou fin du processus). |
-| **`stack`** | Variables locales automatiques, paramètres, *stack frames* d'appels de fonctions. | Lecture + Écriture (`RW-`) | De l'entrée dans le bloc/fonction jusqu'à sa sortie. |
-
-### Lien direct avec les erreurs classiques
-
-- **Écrire dans `rodata` ou `text`** (ex. modifier une chaîne littérale `char *s = "abc"; s[0] = 'X';`) → violation de permission matérielle (MMU) → signal **`SIGSEGV`** (*Segmentation fault*).
-- **Récursion infinie ou tableau local de plusieurs Mo sur la pile** (`int buf[4000000];`) → dépassement de la limite de pile (souvent 8 Mio sous Linux/macOS) → ***stack overflow*** (`SIGSEGV`).
-- **Oublier `free()` sur le tas** → le segment `heap` grossit indéfiniment (**fuite mémoire**).
+| Segment | Contenu en C | Permissions typiques | Durée de vie |
+| :--- | :--- | :---: | :--- |
+| **`text`** | Instructions machine compilées des fonctions (`main`, etc.). | Lecture + Exécution (`r-x`) | Toute la durée du processus. |
+| **`rodata`** | Littéraux de chaînes (`"texte"`), globales `const`. | Lecture seule (`r--`) | Toute la durée du processus. |
+| **`data`** | Variables globales ou `static` initialisées à une valeur non nulle (`int g = 42;`). | Lecture + Écriture (`rw-`) | Toute la durée du processus. |
+| **`BSS`** | Variables globales ou `static` non explicitement initialisées (ou initialisées à `0`) : garanties mises à **zéro** au chargement, sans occuper d'espace dans le fichier exécutable sur disque. | Lecture + Écriture (`rw-`) | Toute la durée du processus. |
+| **`heap` (tas)** | Blocs alloués dynamiquement (`malloc`, `calloc`, `realloc`). | Lecture + Écriture (`rw-`) | De l'allocation jusqu'à `free()` (ou fin du processus). |
+| **`stack` (pile)** | Cadres d'appels (*stack frames*), variables locales automatiques et paramètres. | Lecture + Écriture (`rw-`) | Entrée dans le bloc/fonction → sortie du bloc/fonction. |
 
 ---
 
 ## 3. Pratique / Code
 
-Le programme [`exercises/memory_segments_demo.c`](exercises/memory_segments_demo.c) affiche les adresses virtuelles réelles de variables placées dans chaque segment (`text`, `rodata`, `data`, `BSS`, `heap`, `stack`) et vérifie la direction de croissance de la pile lors d'un appel de fonction imbriqué.
+Le programme [`exercises/memory_segments_demo.c`](exercises/memory_segments_demo.c) place une donnée dans chaque zone (`text`, `rodata`, `data`, `BSS`, `heap`, `stack`), affiche leurs adresses virtuelles respectives, puis appelle une seconde fonction `inspect_nested_stack` pour observer le sens de croissance de la pile.
 
-Note technique ISO C strict (`-Wpedantic`) : la norme n'autorise pas la conversion directe d'un pointeur de fonction en `void *`. Le programme inspecte donc les octets du pointeur de fonction via `memcpy`, et convertit deux adresses de pile en `uintptr_t` pour les comparer sans comportement indéfini.
+Note de conformité C17 (`-Wpedantic`) : la norme ISO C n'autorise pas de convertir directement un pointeur de fonction en `void *` pour `%p`. Le programme copie donc les octets du pointeur de fonction via `memcpy` afin de rester strictement conforme.
+
+Extrait clé :
 
 ```c
 static const char g_rodata_text[] = "constante en lecture seule";
@@ -79,11 +75,11 @@ Compilation et exécution depuis la racine du projet :
 
 ```bash
 cc -std=c17 -Wall -Wextra -Werror -Wpedantic -g \
-  "courses/part_01_cs_and_c_environment/ch02_hardware_and_data_representation/07_process_memory_layout/exercises/memory_segments_demo.c" \
-  -o memory_segments_demo && ./memory_segments_demo
+   "courses/part_01_cs_and_c_environment/ch02_hardware_and_data_representation/07_process_memory_layout/exercises/memory_segments_demo.c" \
+   -o memory_segments_demo && ./memory_segments_demo
 ```
 
-Sortie réelle vérifiée (macOS x86_64 ; adresses différentes à chaque lancement à cause de l'ASLR) :
+Sortie réelle vérifiée (macOS x86_64 ; les adresses exactes changent à chaque lancement à cause de l'ASLR) :
 
 ```text
 Segment text (octets bruts du pointeur de fonction) : 0x0000000101e2a958 (taille = 8 octets)
@@ -96,10 +92,10 @@ Segment stack  (variable locale fonction appelee)  : 0x7ff7be0d3a24
 Direction observee de la pile : adresses decroissantes
 ```
 
-Observations directes sur les adresses :
-- `text` (`0x101e2a958`) < `rodata` (`0x101e2acf0`) < `data` (`0x101e2c020`) < `BSS` (`0x101e2c0a0`) sont regroupés dans les adresses basses du binaire chargé.
-- `heap` (`0x600001808050`) se situe dans une région dédiée aux allocations dynamiques.
-- `stack` (`0x7ff7be0d3a58`) se trouve tout en haut de l'espace d'adressage utilisateur, et la variable locale de la fonction appelée (`0x7ff7be0d3a24`) est à une adresse **plus basse** (`-0x34` octets) : la pile croît vers les adresses décroissantes.
+Observations directes :
+- Les segments de l'exécutable (`text` → `rodata` → `data` → `BSS`) se suivent aux adresses basses (`0x101e2...`).
+- La variable globale `g_bss_uninitialized` vaut bien `0` automatiquement (contrairement à une variable locale non initialisée sur la pile).
+- La variable locale de la fonction appelée (`0x7ff7be0d3a24`) a une adresse inférieure à celle de `main` (`0x7ff7be0d3a58`) : sur `x86_64` (et `arm64`), la pile croît vers les adresses décroissantes.
 
 ---
 
@@ -107,9 +103,10 @@ Observations directes sur les adresses :
 
 | Piège courant | Pourquoi c'est un problème | Bon réflexe d'ingénieur |
 | :--- | :--- | :--- |
-| **Retourner l'adresse d'une variable locale (`return &x;`)** | Dès que la fonction retourne, son *stack frame* est détruit : le pointeur devient un *dangling pointer* (UB dès son déréférencement). | Retourner la valeur par copie, passer un pointeur de sortie depuis l'appelant, ou allouer sur le tas (`malloc`) avec un contrat clair de `free`. |
-| **Allouer de très gros tableaux sur la pile** | La pile a une taille limitée (souvent 8 Mio sous Unix, 1 Mio par défaut sous Windows) : un gros tableau local provoque un *stack overflow* brutal. | Placer les gros tampons sur le tas (`malloc`) ou en stockage statique si leur taille est fixe et maîtrisée. |
-| **Oublier qu'une variable locale non initialisée contient des octets indéterminés** | Contrairement aux variables globales/statiques (segment `BSS`, toujours à `0`), la pile n'est **pas** remise à zéro entre deux appels de fonction. | Toujours initialiser explicitement chaque variable locale lors de sa déclaration (`int count = 0;`). |
+| **Tenter de modifier un littéral de chaîne (`char *s = "abc"; s[0] = 'X';`)** | Le littéral réside en `rodata` (lecture seule) : écrire dedans est un **UB** qui déclenche un *segmentation fault* immédiat. | Déclarer les pointeurs sur littéraux en `const char *s = "abc";`, ou copier dans un tableau modifiable `char s[] = "abc";`. |
+| **Retourner l'adresse d'une variable locale (`return &local;`)** | Dès le retour de la fonction, son cadre de pile est détruit : le pointeur devient pendant (*dangling pointer*) → **UB**. | Retourner par valeur, écrire dans un tampon fourni par l'appelant, ou allouer sur le tas (`malloc`) avec un contrat clair de libération. |
+| **Croire qu'une variable locale sur la pile est initialisée à `0` comme en `BSS`** | Une variable locale non initialisée contient une valeur indéterminée ; la lire est un **UB**. | Toujours initialiser explicitement chaque variable locale lors de sa déclaration (`int x = 0;`). |
+| **Comparer directement deux pointeurs vers des objets indépendants avec `<`** | En ISO C, `<` entre pointeurs n'est défini que s'ils pointent dans le même tableau/objet. | Convertir en `uintptr_t` (`<stdint.h>`) si l'on veut uniquement comparer les valeurs numériques d'adresses à des fins de diagnostic. |
 
 ---
 
@@ -117,31 +114,28 @@ Observations directes sur les adresses :
 
 ### Questions de compréhension
 
-1. Quelle est la différence entre le segment **`data`** et le segment **`BSS`** ? Pourquoi le segment `BSS` réduit-il la taille du fichier binaire sur disque ?
-2. Pourquoi la tentative de modification d'une chaîne littérale placée dans `rodata` provoque-t-elle un `SIGSEGV` ?
-3. Quelle différence existe-t-il entre la gestion de la durée de vie sur la **`stack`** et sur le **`heap`** ?
+1. Quelle différence distingue le segment `data` du segment `BSS`, et pourquoi cette séparation réduit-elle la taille du fichier exécutable sur disque ?
+2. Pourquoi la variable locale d'une fonction appelée a-t-elle généralement une adresse plus petite que celle de `main` sur `x86_64` ?
+3. Dans quel segment mémoire se trouve chacune des entités suivantes : (a) le code de `main`, (b) `"hello"`, (c) `static int counter;` (sans valeur initiale), (d) un tableau retourné par `malloc(1024)`, (e) `int i = 0;` dans `main` ?
 
 ### Mini-exercice pratique
 
-Modifie [`exercises/memory_segments_demo.c`](exercises/memory_segments_demo.c) pour :
-1. Ajouter une variable `static int local_static = 7;` dans `main` et afficher son adresse : dans quel segment se trouve-t-elle (proche de `data` ou de `stack`) ?
-2. Allouer un second bloc `int *heap_value_2 = malloc(sizeof *heap_value_2);`, afficher son adresse (et vérifier qu'il est proche de `heap_value`), puis libérer les deux blocs avec `free`.
-3. Exécuter le programme deux fois de suite pour observer l'effet de l'ASLR sur les adresses affichées.
+1. Lancez [`exercises/memory_segments_demo.c`](exercises/memory_segments_demo.c) deux fois de suite : vérifiez que les adresses affichées changent à chaque exécution (effet de l'ASLR).
+2. Inspectez les sections du binaire compilé avec `size ./memory_segments_demo` (macOS et Linux) et repérez les tailles des segments de code (`__TEXT`/`text`) et de données (`__DATA`/`data`/`bss`).
 
 ---
 
 ## 6. À retenir
 
-- Un processus C dispose d'un espace d'adressage virtuel découpé en segments aux rôles et permissions distincts : **`text`**, **`rodata`**, **`data`**, **`BSS`**, **`heap`** et **`stack`**.
-- Les variables globales et `static` vivent toute la durée du programme (`data`/`BSS`) et sont initialisées à zéro par défaut.
-- Les variables locales vivent sur la **`stack`** (gestion automatique, taille limitée, non initialisées par défaut).
-- Les allocations `malloc`/`calloc`/`realloc` vivent sur le **`heap`** (taille flexible, libération manuelle obligatoire via `free`).
+- Un processus C s'exécute dans un espace d'adressage virtuel structuré en segments aux permissions et durées de vie distinctes : **`text`**, **`rodata`**, **`data`**, **`BSS`**, **`heap`** et **`stack`**.
+- Les variables globales/statiques non initialisées résident dans **`BSS`** et sont garanties à `0` ; les variables locales sur la **`stack`** ne sont **jamais** initialisées automatiquement.
+- La **`stack`** gère les appels de fonctions rapidement mais avec une taille limitée ; le **`heap`** (`malloc`/`free`) gère les données de taille dynamique ou survivant à l'appel de fonction.
+- Respecter les permissions et la durée de vie de chaque segment évite la majorité des *segmentation faults* et des *dangling pointers*.
 
 ---
 
 ## Références
 
-- Michael Kerrisk, *The Linux Programming Interface* (No Starch Press) — Chapitre 6 (« Processes », section 6.3 « Memory Layout of a Process »).
-- Randal E. Bryant & David R. O'Hallaron, *Computer Systems: A Programmer's Perspective* (3e éd.) — Chapitres 7 et 9.
-- ISO/IEC 9899:2018 (C17) — Section 6.2.4 (*Storage durations of objects*).
-- Page `man size` (inspection des tailles des segments `text`, `data`, `bss` d'un binaire compilé).
+- Randal E. Bryant & David R. O'Hallaron, *Computer Systems: A Programmer's Perspective* (3e éd.) — Chapitre 9 (*Virtual Memory*).
+- Michael Kerrisk, *The Linux Programming Interface* — Section 6.3 (*Memory Layout of a Process*).
+- ISO/IEC 9899:2018 (C17) — Section 6.2.4 (*Storage durations of objects*) et 6.7.9 (*Initialization*).

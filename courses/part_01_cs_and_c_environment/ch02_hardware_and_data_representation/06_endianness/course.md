@@ -8,70 +8,66 @@
 
 ## 1. Intuition
 
-Un `uint8_t` (1 octet) n'a qu'une seule façon d'être rangé en mémoire. Mais dès qu'une donnée s'étend sur plusieurs octets — un `uint16_t` (2 octets), un `uint32_t` (4 octets) ou un `uint64_t` (8 octets) — le processeur doit choisir dans quel ordre placer ces octets aux adresses mémoire croissantes : **l'octet de poids fort en premier** (*big-endian*) ou **l'octet de poids faible en premier** (*little-endian*).
+Un entier sur 1 octet (`uint8_t`) n'occupe qu'une seule case mémoire : son stockage est sans ambiguïté. En revanche, un entier sur 4 octets comme `0x12345678` occupe **4 adresses consécutives** (`A`, `A+1`, `A+2`, `A+3`). Quel octet le processeur place-t-il à l'adresse la plus basse `A` : l'octet de poids fort (`0x12`) ou l'octet de poids faible (`0x78`) ?
 
-Cette différence n'a aucun impact tant que vous manipulez vos entiers dans un même programme sur une même machine. En revanche, dès que vous **lisez un fichier binaire** (PNG, WAV, ELF), **communiquez sur le réseau** (TCP/IP) ou **inspectez de la mémoire brute** dans un débogueur, ignorer l'*endianness* inverse complètement les valeurs numériques.
+Cette convention s'appelle l'**ordre des octets** (*endianness*). Elle est invisible tant que vos données restent dans le même programme en mémoire, mais devient critique dès que vous inspectez la mémoire brute, lisez/écrivez un **fichier binaire** (PNG, ELF, SQLite) ou échangez des paquets sur le **réseau** (TCP/IP).
 
 ---
 
 ## 2. Explication structurée
 
-### Little-endian vs Big-endian sur l'entier `0x12345678`
+### Little-endian vs Big-endian pour `uint32_t x = 0x12345678u`
 
-Dans le nombre hexadécimal `0x12345678` :
-- `0x12` est l'**octet de poids fort** (*MSB — Most Significant Byte*).
-- `0x78` est l'**octet de poids faible** (*LSB — Least Significant Byte*).
+Dans `0x12345678` :
+- **`0x12`** est l'octet de poids fort (*MSB — Most Significant Byte*).
+- **`0x78`** est l'octet de poids faible (*LSB — Least Significant Byte*).
 
-Voici comment ces 4 octets sont disposés à partir d'une adresse de base `0x1000` :
+| Convention | Adresse `A+0` | Adresse `A+1` | Adresse `A+2` | Adresse `A+3` | Architectures / protocoles typiques |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Big-endian** (poids fort en premier) | `0x12` | `0x34` | `0x56` | `0x78` | Protocoles réseau TCP/IP (*network byte order*), PNG, Java bytecode, SPARC, anciens PowerPC/MIPS. |
+| **Little-endian** (poids faible en premier) | `0x78` | `0x56` | `0x34` | `0x12` | `x86` / `x86_64`, `ARM64` (macOS Apple Silicon, majorité Linux/Android/Windows), `RISC-V`, formats x86 ELF/PE, fichiers WAV/ZIP. |
 
-```text
-Adresse mémoire :   0x1000   0x1001   0x1002   0x1003
+### Ce que l'endianness n'affecte PAS
 
-Big-endian      :  [ 0x12 ] [ 0x34 ] [ 0x56 ] [ 0x78 ]   (MSB en premier — ordre réseau)
-Little-endian   :  [ 0x78 ] [ 0x56 ] [ 0x34 ] [ 0x12 ]   (LSB en premier — x86-64, ARM64 moderne)
+Point crucial souvent mal compris :
+- L'endianness concerne l'**ordre des octets en mémoire**, **pas** les opérateurs arithmétiques ou de décalage en C.
+- Quelle que soit la machine (little-endian ou big-endian), `0x12345678u >> 24` vaut **toujours** `0x12u` et `0x12345678u & 0xFFu` vaut **toujours** `0x78u`.
+- Les tableaux d'octets et les chaînes `char[]` (`"ABCD"`) sont toujours stockés dans l'ordre des indices (`'A'` à `A+0`, `'B'` à `A+1`, `'C'` à `A+2`, `'D'` à `A+3`).
+
+### Comment écrire du code de sérialisation indépendant de l'architecture
+
+Grâce au fait que les décalages de bits (`>>`, `<<`) opèrent toujours sur la **valeur logique** de l'entier (et non sur l'ordre physique en mémoire), on peut sérialiser et désérialiser un entier en big-endian (ou little-endian) de façon **100 % portable** :
+
+```c
+/* Toujours big-endian, que le CPU hote soit little-endian ou big-endian */
+out[0] = (uint8_t)((value >> 24) & 0xFFu);
+out[1] = (uint8_t)((value >> 16) & 0xFFu);
+out[2] = (uint8_t)((value >> 8) & 0xFFu);
+out[3] = (uint8_t)(value & 0xFFu);
 ```
 
-| Convention | Principe | Où la rencontre-t-on ? |
-| :--- | :--- | :--- |
-| **Little-endian** | L'octet de poids faible (`LSB`) est stocké à l'adresse la plus basse. | Processeurs x86, x86-64 (Intel/AMD), ARM64 (Apple Silicon, Linux ARM64, smartphones), RISC-V (mode standard). |
-| **Big-endian** | L'octet de poids fort (`MSB`) est stocké à l'adresse la plus basse. | **Ordre réseau** (*network byte order* : IP, TCP, UDP, DNS), formats binaires comme PNG et JPEG, certains équipements réseau/mainframes (IBM z/Architecture, anciens PowerPC/SPARC). |
-
-### Point crucial : l'*endianness* porte sur les octets, pas sur les opérations mathématiques
-
-Les opérateurs C de décalage et de masque (`>>`, `<<`, `&`, `|`) travaillent toujours sur la **valeur mathématique** de l'entier, indépendamment de l'*endianness* matérielle !
-- Sur une machine little-endian **et** sur une machine big-endian, `(0x12345678u >> 24) & 0xFFu` renvoie **toujours** `0x12`.
-- C'est exactement ce qui permet d'écrire une **sérialisation et désérialisation 100 % portables** par décalages de bits, sans jamais avoir besoin de `#ifdef __LITTLE_ENDIAN__` dans le code métier.
+En programmation réseau POSIX (`<arpa/inet.h>`, Partie 9), les fonctions `htons`/`htonl` (*host to network short/long*) et `ntohs`/`ntohl` convertissent entre l'ordre hôte et l'ordre réseau (big-endian).
 
 ---
 
 ## 3. Pratique / Code
 
-Le programme [`exercises/detect_endianness.c`](exercises/detect_endianness.c) :
-1. Copie les octets de `uint32_t sample = 0x12345678u` dans un tableau d'`unsigned char` via `memcpy` pour observer l'ordre mémoire de la machine hôte.
-2. Implémente deux fonctions portables (`write_u32_be` et `read_u32_be`) qui encodent et décodent un entier 32 bits en **big-endian (ordre réseau)** quel que soit le processeur.
+Le programme [`exercises/detect_endianness.c`](exercises/detect_endianness.c) copie les octets d'un `uint32_t` valant `0x12345678u` dans un tableau `unsigned char[4]` via `memcpy`, affiche chaque octet par adresse croissante, identifie l'endianness de la machine, puis illustre une sérialisation/désérialisation portable en big-endian.
+
+Extrait clé :
 
 ```c
-static void write_u32_be(uint8_t out[4], uint32_t value) {
-    out[0] = (uint8_t)((value >> 24) & 0xFFu);
-    out[1] = (uint8_t)((value >> 16) & 0xFFu);
-    out[2] = (uint8_t)((value >> 8) & 0xFFu);
-    out[3] = (uint8_t)(value & 0xFFu);
-}
-
-static uint32_t read_u32_be(const uint8_t in[4]) {
-    return ((uint32_t)in[0] << 24)
-         | ((uint32_t)in[1] << 16)
-         | ((uint32_t)in[2] << 8)
-         | (uint32_t)in[3];
-}
+const uint32_t sample = 0x12345678u;
+unsigned char raw[sizeof sample];
+memcpy(raw, &sample, sizeof sample);
 ```
 
 Compilation et exécution depuis la racine du projet :
 
 ```bash
 cc -std=c17 -Wall -Wextra -Werror -Wpedantic -g \
-  "courses/part_01_cs_and_c_environment/ch02_hardware_and_data_representation/06_endianness/exercises/detect_endianness.c" \
-  -o detect_endianness && ./detect_endianness
+   "courses/part_01_cs_and_c_environment/ch02_hardware_and_data_representation/06_endianness/exercises/detect_endianness.c" \
+   -o detect_endianness && ./detect_endianness
 ```
 
 Sortie réelle vérifiée (macOS x86_64) :
@@ -90,17 +86,15 @@ Serialisation portable en big-endian (ordre reseau) :
 Deserialisation portable : 0x12345678 (identique)
 ```
 
-À noter : avec `-O2`, GCC et Clang reconnaissent le motif de `write_u32_be` / `read_u32_be` et génèrent directement une instruction CPU d'inversion d'octets (`bswap` sur x86-64, `rev` sur ARM64), combinant portabilité totale et performance maximale.
-
 ---
 
 ## 4. Pièges courants, comportements indéfinis et compromis
 
 | Piège courant | Pourquoi c'est un problème | Bon réflexe d'ingénieur |
 | :--- | :--- | :--- |
-| **Écrire un `int` ou une `struct` brut avec `fwrite(&x, sizeof x, 1, f)` pour un format échangé** | Le fichier dépend de l'*endianness*, de la taille des types et du *padding* de la machine d'origine. | Définir explicitement l'ordre d'octets du format (souvent big-endian ou little-endian documenté) et utiliser des fonctions `read_u32_be`/`write_u32_be` (ou `htons`/`htonl` en réseau POSIX). |
-| **Croire que `>> 8` dépend de l'*endianness*** | Conduit à écrire du code conditionnel inutile et source de bugs. | Se souvenir que les décalages et masques opèrent sur les valeurs numériques, pas sur les adresses mémoire. |
-| **Oublier de caster `in[0]` en `uint32_t` avant `<< 24`** | Un `uint8_t` promu en `int` signé puis décalé de 24 bits peut déborder dans le bit de signe (`>= 0x80 << 24`) → **Undefined Behavior** en C17. | Toujours convertir explicitement en `(uint32_t)in[0] << 24` avant de décaler. |
+| **Écrire un `uint32_t` ou une `struct` directement dans un fichier ou socket avec `fwrite(&x, sizeof x, 1, f)`** | Le fichier généré dépend de l'endianness (et du padding) de la machine émettrice et devient illisible sur une architecture différente. | Définir explicitement l'endianness du format (souvent big-endian pour le réseau, little-endian pour certains formats disque) et sérialiser octet par octet par décalages. |
+| **Oublier de convertir en `uint32_t` avant un décalage à gauche dans `read_u32_be`** | En C, `in[0] << 24` sur un `uint8_t` est promu en **`int` signé** : si `in[0] >= 0x80`, décaler dans le bit de signe d'un `int` 32 bits est un **UB**. | Toujours convertir explicitement chaque octet en type cible non signé avant le décalage : `(uint32_t)in[0] << 24`. |
+| **Transtyper un tampon d'octets directement en `*(uint32_t *)buf`** | Double risque : violation potentielle d'alignement (UB / crash sur certaines architectures) et dépendance à l'endianness hôte. | Lire et reconstruire les entiers depuis `const uint8_t *` via décalages ou `memcpy`. |
 
 ---
 
@@ -108,26 +102,26 @@ Deserialisation portable : 0x12345678 (identique)
 
 ### Questions de compréhension
 
-1. Comment l'entier `uint16_t x = 0xCAFEu;` est-il stocké aux adresses `A` et `A + 1` sur une machine **little-endian** ? Et sur une machine **big-endian** ?
-2. Pourquoi le réseau TCP/IP impose-t-il un ordre d'octets standard (*network byte order* = big-endian) ?
-3. Pourquoi `write_u32_be` fonctionne-t-elle aussi bien sur un processeur little-endian que sur un processeur big-endian ?
+1. Comment les 4 octets de `0xCAFEBABEu` sont-ils disposés aux adresses `A+0`, `A+1`, `A+2`, `A+3` sur une machine little-endian, puis sur une machine big-endian ?
+2. Pourquoi la fonction `write_u32_be` fonctionne-t-elle sans `#ifdef` sur **toutes** les architectures, little-endian comme big-endian ?
+3. Pourquoi doit-on écrire `((uint32_t)in[0] << 24)` plutôt que `(in[0] << 24)` dans `read_u32_be` ?
 
 ### Mini-exercice pratique
 
-Ajoute dans [`exercises/detect_endianness.c`](exercises/detect_endianness.c) deux fonctions `write_u32_le` et `read_u32_le` pour sérialiser/désérialiser en **little-endian** (format utilisé par exemple dans les fichiers WAV et ZIP), puis vérifie que `write_u32_le` produit `78 56 34 12` et que `read_u32_le` restitue `0x12345678`.
+Ajoutez dans [`exercises/detect_endianness.c`](exercises/detect_endianness.c) deux fonctions `write_u32_le` et `read_u32_le` (format little-endian explicite), puis vérifiez que `write_u32_le` produit `78 56 34 12` pour `0x12345678u` et que `read_u32_le` reconstruit `0x12345678u`.
 
 ---
 
 ## 6. À retenir
 
-- L'***endianness*** désigne l'ordre de stockage en mémoire des octets d'une valeur multi-octets : **little-endian** (LSB en premier, x86-64/ARM64) vs **big-endian** (MSB en premier, ordre réseau).
-- Les opérations arithmétiques et bit à bit (`<<`, `>>`, `&`, `|`) opèrent sur les valeurs logiques et sont indépendantes de l'*endianness*.
-- Pour la sérialisation binaire (fichiers, réseau), toujours encoder/décoder explicitement octet par octet avec des types `<stdint.h>` et des casts non signés avant décalage.
+- L'**endianness** définit l'ordre de stockage en mémoire des octets d'une donnée multi-octets : **little-endian** (octet de poids faible à l'adresse la plus basse) ou **big-endian** (octet de poids fort en premier).
+- Les CPU grand public actuels (`x86_64`, `ARM64` courant) sont majoritairement **little-endian**, tandis que les protocoles réseau TCP/IP imposent le **big-endian** (*network byte order*).
+- Les opérations bit à bit (`<<`, `>>`, `&`) travaillent toujours sur la valeur logique et permettent d'écrire une sérialisation/désérialisation **100 % portable**.
 
 ---
 
 ## Références
 
-- Randal E. Bryant & David R. O'Hallaron, *Computer Systems: A Programmer's Perspective* (3e éd.) — Section 2.1.3 (« Addressing and Byte Ordering »).
-- Rob Pike (2012), *The Byte Order Fallacy* (sérialisation portable par décalages de bits).
-- RFC 1700 / POSIX `<arpa/inet.h>` (`htons`, `htonl`, `ntohs`, `ntohl`).
+- Randal E. Bryant & David R. O'Hallaron, *Computer Systems: A Programmer's Perspective* (3e éd.) — Section 2.1.3 (*Addressing and Byte Ordering*).
+- Rob Pike (2012), *The Byte Order Fallacy* (commandcenter.blogspot.com).
+- ISO/IEC 9899:2018 (C17) — Section 6.2.6 (*Representations of types*).
