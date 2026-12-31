@@ -1,0 +1,53 @@
+.DS_Store
+
+# Fichiers objets, bibliothèques compilées et dépendances générées
+*.o
+*.obj
+*.d
+*.a
+*.la
+*.lo
+*.so
+*.so.*
+*.dylib
+*.dll
+*.lib
+
+# Exécutables et sorties par défaut du compilateur
+*.out
+*.exe
+*.app
+a.out
+
+# Symboles de débogage (macOS / Linux) et core dumps
+*.dSYM/
+*.pdb
+*.ilk
+core
+core.*
+vgcore.*
+
+# Répertoires de build (Make / CMake / Meson)
+build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+
+# Couverture de code et profilage
+*.gcov
+*.gcda
+*.gcno
+gmon.out
+perf.data
+perf.data.old
+
+# Cache d'outillage / LSP
+.cache/
+.clangd/
+
+# Journaux et fichiers temporaires
+*.log
+*.tmp
+*.bak
